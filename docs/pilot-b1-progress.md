@@ -2,6 +2,8 @@
 
 **2026-12-15 · Design review · Hardware validation pending**
 
+**Design files and Rust code:** [Pilotra](https://github.com/sickcell6000/Pilotra). Pilotra is the product name; Pilot B1 is its current hardware revision. 電路圖、PCB 與 Rust 程式已公開於 Pilotra。
+
 B1 is a proposed pair of self-contained low-voltage controllers. The goal is to eliminate manual modem rework for repeatable, isolated bench tests. No boards have been assembled. Manufacture, vehicle connection and power switching remain on hold.
 
 B1 目前有車端與樁端兩套工程設計及離線模擬結果。尚未完成打樣、實機 PLC 互通或充電驗證。兩路低壓訊號僅保留介面，不提供高壓控制。原型未接入 HotWire，也未執行論文的實車或公共站點實驗。
