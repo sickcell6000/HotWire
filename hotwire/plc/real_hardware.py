@@ -39,7 +39,7 @@ board while they wire up the analog front end.
 """
 from __future__ import annotations
 
-from time import time
+from time import monotonic, time
 from typing import Callable, Optional
 
 try:
@@ -83,6 +83,14 @@ def _cfg(key: str, default: str) -> str:
 def _cfg_bool(key: str, default: bool) -> bool:
     raw = _cfg(key, "true" if default else "false").strip().lower()
     return raw in ("1", "true", "yes", "on")
+
+
+# A loss must last this long, so that one odd report does not end a session.
+_LOSS_CONFIRM_S = 0.5
+
+
+def _confirmed(since: Optional[float]) -> bool:
+    return since is not None and monotonic() - since >= _LOSS_CONFIRM_S
 
 
 class RealHardwareInterface:
@@ -130,6 +138,9 @@ class RealHardwareInterface:
         self.IsAccuFull: bool = False
         self.contactor_confirmed: bool = False
         self.plugged_in: Optional[bool] = None
+        # Since when the board reports a loss, see isUnplugged / isStateCLost.
+        self._unplugged_since: Optional[float] = None
+        self._state_c_lost_since: Optional[float] = None
         self.lock_confirmed: bool = False
         self.enabled: bool = True  # flip False to request an orderly stop
         self.demoAuthenticationCounter: int = 0
@@ -237,11 +248,22 @@ class RealHardwareInterface:
         self.addToTrace("CP -> State B")
         self._write("cp=0\n")
         self.outvalue &= ~_OUT_BIT_CP
+        self._state_c_lost_since = None
 
     def setStateC(self) -> None:
         self.addToTrace("CP -> State C (charging)")
         self._write("cp=1\n")
         self.outvalue |= _OUT_BIT_CP
+        self._state_c_lost_since = None
+
+    def isStateCLost(self) -> bool:
+        """State C is requested, but the board reports that it is off."""
+        return _confirmed(self._state_c_lost_since)
+
+    def isUnplugged(self) -> bool:
+        """The board saw a plug before and reports now that it is gone.
+        Never true for boards that do not report ``plugged_in=``."""
+        return _confirmed(self._unplugged_since)
 
     def setPowerRelayOn(self) -> None:
         self.addToTrace("Power relay ON")
@@ -496,6 +518,10 @@ class RealHardwareInterface:
                 self.addToTrace("<< CP state confirmed")
             else:
                 self.addToTrace("<< CP state MISMATCH")
+            if state or not self.outvalue & _OUT_BIT_CP:
+                self._state_c_lost_since = None
+            elif self._state_c_lost_since is None:
+                self._state_c_lost_since = monotonic()
         elif line.startswith("ccs_contactor_wanted_closed="):
             try:
                 state = int(line[len("ccs_contactor_wanted_closed="):])
@@ -537,6 +563,10 @@ class RealHardwareInterface:
                 v = bool(int(line[len("plugged_in="):]))
             except ValueError:
                 return
+            if v:
+                self._unplugged_since = None
+            elif self.plugged_in:
+                self._unplugged_since = monotonic()
             self.plugged_in = v
             if self._logged_plugged_in != v:
                 self._logged_plugged_in = v

@@ -67,6 +67,12 @@ class SimulatedHardwareInterface:
     def setStateC(self) -> None:
         self.addToTrace("CP -> State C (charging)")
 
+    def isStateCLost(self) -> bool:
+        return False
+
+    def isUnplugged(self) -> bool:
+        return False
+
     def setPowerRelayOn(self) -> None:
         self._power_relay_on = True
         self.addToTrace("Power relay ON")

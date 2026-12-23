@@ -929,6 +929,11 @@ class fsmEvse:
         self.Tcp.mainfunction()
         if self.Tcp.isRxDataAvailable():
             self.rxData = self.Tcp.getRxData()
+        if (self.state not in (STATE_WAIT_APP_HANDSHAKE, STATE_STOPPED)
+                and self.hardwareInterface.isUnplugged()):
+            self.addToTrace("Vehicle unplugged, ending the session")
+            self.reInit()
+            return
         self.cyclesInState += 1
         handler = self._dispatch.get(self.state)
         if handler is None:

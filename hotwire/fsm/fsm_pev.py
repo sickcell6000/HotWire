@@ -455,7 +455,7 @@ class fsmPev:
         pass
 
     def _state_connecting(self) -> None:
-        if self.cyclesInState < 30:
+        if self.cyclesInState < 30 or self.hardwareInterface.isUnplugged():
             return
         evse_ip = self.addressManager.getSeccIp()
         secc_port = self.addressManager.getSeccTcpPort()
@@ -879,12 +879,8 @@ class fsmPev:
                 if is_error_evse_status_code(status_code):
                     self.enterState(STATE_UNRECOVERABLE_ERROR)
                     return
-                if self.hardwareInterface.getIsAccuFull() or self.isUserStopRequest:
-                    reason = (
-                        "Accu full"
-                        if self.hardwareInterface.getIsAccuFull()
-                        else "User req stop"
-                    )
+                reason = self._stop_reason()
+                if reason:
                     self.publishStatus(reason)
                     self._send_power_delivery_req(on=False)
                     self.wasPowerDeliveryRequestedOn = False
@@ -907,6 +903,16 @@ class fsmPev:
                 self.isBulbOn = True
         if self.isTooLong():
             self.enterState(STATE_SEQUENCE_TIMEOUT)
+
+    def _stop_reason(self) -> str:
+        """Why charging should end in the regular way, empty to go on."""
+        if self.hardwareInterface.getIsAccuFull():
+            return "Accu full"
+        if self.isUserStopRequest:
+            return "User req stop"
+        if self.hardwareInterface.isStateCLost():
+            return "Board left state C"
+        return ""
 
     def _state_wait_welding_res(self) -> None:
         if self.rxData:
@@ -957,6 +963,30 @@ class fsmPev:
         self.hardwareInterface.setStateB()
         self.DelayCycles = 66
         self.enterState(STATE_SAFE_SHUTDOWN_WAIT_CHARGER)
+
+    def _check_connection(self) -> None:
+        """Leave a running session when the plug or state C is gone."""
+        if not STATE_CONNECTED <= self.state <= STATE_WAIT_CURRENT_DEMAND_RES:
+            return
+        if self.hardwareInterface.isUnplugged():
+            # Nothing is connected any more, so there is no charger to wait for.
+            self.publishStatus("Unplugged")
+            self.addToTrace("Unplugged: state B, opening contactors")
+            self.hardwareInterface.setStateB()
+            self.hardwareInterface.setPowerRelayOff()
+            self.hardwareInterface.setRelay2Off()
+            self.DelayCycles = 33
+            self.enterState(STATE_SAFE_SHUTDOWN_WAIT_CONTACTORS)
+        elif self.hardwareInterface.isStateCLost() and self._before_charging():
+            self.addToTrace("Board refused or left state C before charging")
+            self.enterState(STATE_UNRECOVERABLE_ERROR)
+
+    def _before_charging(self) -> bool:
+        """While charging, _stop_reason ends the session in order instead."""
+        return self.state < STATE_WAIT_POWER_DELIVERY_RES or (
+            self.state == STATE_WAIT_POWER_DELIVERY_RES
+            and self.wasPowerDeliveryRequestedOn
+        )
 
     def _state_safe_shutdown_wait_charger(self) -> None:
         self.connMgr.ApplOk()
@@ -1050,6 +1080,7 @@ class fsmPev:
     def mainfunction(self) -> None:
         if self.Tcp.isRxDataAvailable():
             self.rxData = self.Tcp.getRxData()
+        self._check_connection()
         self.cyclesInState += 1
         handler = self._dispatch.get(self.state)
         if handler is None:
