@@ -66,7 +66,7 @@ KEY_GROUPS: list[tuple[str, list[str]]] = [
         "tcp_port_15118_compliant",
     ]),
     ("EVSE behaviour", [
-        "evse_simulate_precharge",
+        "evse_simulate_precharge", "evse_stop_after_evccid",
         "use_evsepresentvoltage_for_precharge_end",
         "use_physical_inlet_voltage_during_chargeloop",
         "u_delta_max_for_end_of_precharge",

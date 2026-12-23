@@ -75,6 +75,18 @@ _SET_KEY_CNF_TIMEOUT_S = 0.8
 # Per-spec (ISO 15118-3 §A.7.1) PEV sends 10 sound frames.
 _NUM_SOUNDS = 10
 
+# Recovery after a lost frame. The powerline drops frames, and a peer that
+# misses one answer starts over, so neither side may wait forever.
+# EVSE: answer with the sounds received so far (TT_EVSE_match_MNBC).
+_SOUNDS_TIMEOUT_S = 0.6
+# Both sides: repeat an unanswered request, at most this often.
+_RESPONSE_TIMEOUT_S = 0.4
+_MAX_RESENDS = 2
+# PEV: no attenuation result after the last sound, start a new round.
+_ATTEN_RESULT_TIMEOUT_S = 2.0
+# EVSE: give up a round without progress (TT_EVSE_match_session).
+_ROUND_TIMEOUT_S = 10.0
+
 
 # --- Role constants ---------------------------------------------------
 
@@ -158,6 +170,12 @@ class SlacStateMachine:
         # PEV-side PARAM.REQ retry bookkeeping (see tick()).
         self._last_param_req_time: Optional[float] = None
 
+        # Lost-frame recovery (see _recover_evse / _recover_pev).
+        self._last_progress: float = time.monotonic()
+        self._sounds_started: Optional[float] = None
+        self._awaiting_since: Optional[float] = None
+        self._resends = 0
+
         # Coarse state.
         if role == ROLE_EVSE:
             self.state = SLAC_WAIT_PARAM_REQ
@@ -236,6 +254,11 @@ class SlacStateMachine:
             if frame is not None:
                 self._handle(frame)
 
+        if self.role == ROLE_EVSE:
+            self._recover_evse(time.monotonic())
+        else:
+            self._recover_pev(time.monotonic())
+
         # SET_KEY.CNF budget: if the local modem never replies, declare
         # paired anyway. The peer protocol handshake already succeeded,
         # and downstream SDP/V2G traffic will either work (modem joined
@@ -253,6 +276,66 @@ class SlacStateMachine:
 
     def has_failed(self) -> bool:
         return self.state == SLAC_FAILED
+
+    # ---- lost-frame recovery ---------------------------------------
+
+    def _reset_round(self) -> None:
+        """Forget the attenuation phase so a new round starts clean."""
+        self._sounds_remaining = _NUM_SOUNDS
+        self._sounds_received = 0
+        self._start_atten_sent = False
+        self._last_sound_time = None
+        self._sounds_started = None
+        self._awaiting_since = None
+        self._resends = 0
+        self._last_progress = time.monotonic()
+
+    def _response_overdue(self, now: float) -> bool:
+        return (self._awaiting_since is not None
+                and now - self._awaiting_since >= _RESPONSE_TIMEOUT_S)
+
+    def _recover_evse(self, now: float) -> None:
+        if self.state not in (SLAC_WAIT_SOUNDS, SLAC_WAIT_MATCH_REQ):
+            return
+        if self.state == SLAC_WAIT_SOUNDS:
+            if self._awaiting_since is None:
+                if (self._sounds_received > 0
+                        and self._sounds_started is not None
+                        and now - self._sounds_started >= _SOUNDS_TIMEOUT_S):
+                    self.trace(
+                        f"[SLAC evse] only {self._sounds_received}/{_NUM_SOUNDS} "
+                        "sounds arrived; answering with those"
+                    )
+                    self._send_atten_char_ind()
+            elif self._response_overdue(now) and self._resends < _MAX_RESENDS:
+                self._resends += 1
+                self.trace("[SLAC evse] no CM_ATTEN_CHAR.RSP; repeating IND")
+                self._send_atten_char_ind()
+        if now - self._last_progress >= _ROUND_TIMEOUT_S:
+            self.trace("[SLAC evse] pairing round stalled; waiting for a new one")
+            self._reset_round()
+            self.state = SLAC_WAIT_PARAM_REQ
+
+    def _recover_pev(self, now: float) -> None:
+        if (self.state == SLAC_WAIT_ATTEN_CHAR
+                and self._sounds_remaining == 0
+                and self._last_sound_time is not None
+                and now - self._last_sound_time >= _ATTEN_RESULT_TIMEOUT_S):
+            self._restart_pev("no CM_ATTEN_CHAR.IND")
+        elif (self.state == SLAC_WAIT_MATCH_CNF
+                and self._response_overdue(now)):
+            if self._resends < _MAX_RESENDS:
+                self._resends += 1
+                self.trace("[SLAC pev] no CM_SLAC_MATCH.CNF; repeating REQ")
+                self._send_slac_match_req()
+            else:
+                self._restart_pev("no CM_SLAC_MATCH.CNF")
+
+    def _restart_pev(self, reason: str) -> None:
+        self.trace(f"[SLAC pev] {reason}; starting a new pairing round")
+        self._reset_round()
+        self.run_id = os.urandom(8)     # a new round needs a new run_id
+        self.state = SLAC_IDLE
 
     # ---- frame handlers --------------------------------------------
 
@@ -278,8 +361,19 @@ class SlacStateMachine:
         else:
             self._handle_pev(frame)
 
+    def _starts_round(self, frame: HomePlugFrame) -> bool:
+        """EVSE: a PARAM.REQ is always welcome while idle. Later only the
+        same vehicle may start over (it missed one of our answers or was
+        plugged in again). Another vehicle nearby must not break the round.
+        """
+        return (frame.is_slac_param_req()
+                and self.state != SLAC_FAILED
+                and (self.state == SLAC_WAIT_PARAM_REQ
+                     or frame.src_mac == self.peer_mac))
+
     def _handle_evse(self, frame: HomePlugFrame) -> None:
-        if self.state == SLAC_WAIT_PARAM_REQ and frame.is_slac_param_req():
+        if self._starts_round(frame):
+            self._reset_round()
             run_id = extract_run_id(frame)
             if run_id:
                 self.run_id = run_id
@@ -300,9 +394,15 @@ class SlacStateMachine:
         # CM_ATTEN_CHAR.IND after the last one arrives.
         if self.state == SLAC_WAIT_SOUNDS:
             if frame.is_start_atten_char_ind():
-                # Just bookkeeping; START_ATTEN_CHAR is informational.
+                if self._sounds_started is None:
+                    self._sounds_started = time.monotonic()
                 return
             if frame.is_mnbc_sound_ind():
+                if self._awaiting_since is not None:
+                    return              # already answered this round
+                if self._sounds_started is None:
+                    self._sounds_started = time.monotonic()
+                self._last_progress = time.monotonic()
                 self._sounds_received += 1
                 self.trace(
                     f"[SLAC evse] sound {self._sounds_received}/{_NUM_SOUNDS}"
@@ -314,6 +414,7 @@ class SlacStateMachine:
                 return
             if frame.is_atten_char_rsp():
                 self.trace("[SLAC evse] got CM_ATTEN_CHAR.RSP; awaiting MATCH.REQ")
+                self._last_progress = time.monotonic()
                 self.state = SLAC_WAIT_MATCH_REQ
                 return
             # The simplified harness skips attenuation entirely and jumps
@@ -332,6 +433,13 @@ class SlacStateMachine:
             self._send_slac_match_cnf()
             self._finish_paired()
             return
+
+        # Our CNF got lost and the vehicle asks again: same key, same answer.
+        if (self.state in (SLAC_WAIT_SET_KEY_CNF, SLAC_PAIRED)
+                and frame.is_slac_match_req()
+                and frame.src_mac == self.peer_mac):
+            self.trace("[SLAC evse] repeated CM_SLAC_MATCH.REQ; repeating CNF")
+            self._send_slac_match_cnf()
 
     def _handle_pev(self, frame: HomePlugFrame) -> None:
         if self.state == SLAC_WAIT_PARAM_CNF and frame.is_slac_param_cnf():
@@ -354,7 +462,17 @@ class SlacStateMachine:
             )
             self._send_atten_char_rsp(frame.src_mac)
             self._send_slac_match_req()
+            self._resends = 0
             self.state = SLAC_WAIT_MATCH_CNF
+            return
+
+        # The EVSE missed our RSP and repeats its IND.
+        if (self.state == SLAC_WAIT_MATCH_CNF
+                and frame.is_atten_char_ind()
+                and frame.src_mac == self.peer_mac):
+            self.trace("[SLAC pev] repeated CM_ATTEN_CHAR.IND; repeating RSP")
+            self._send_atten_char_rsp(frame.src_mac)
+            self._send_slac_match_req()
             return
 
         if self.state == SLAC_WAIT_MATCH_CNF and frame.is_slac_match_cnf():
@@ -397,6 +515,7 @@ class SlacStateMachine:
             evse_mac=self.peer_mac,
         )
         self.transport.send(frame.to_bytes())
+        self._awaiting_since = time.monotonic()
 
     def _send_slac_match_cnf(self) -> None:
         assert self.peer_mac is not None
@@ -445,6 +564,7 @@ class SlacStateMachine:
             num_sounds=self._sounds_received,
         )
         self.transport.send(frame.to_bytes())
+        self._awaiting_since = time.monotonic()
 
     def _send_atten_char_rsp(self, evse_mac: bytes) -> None:
         """PEV: acknowledge the EVSE's attenuation profile with RESULT=0."""

@@ -20,7 +20,7 @@ from pathlib import Path
 # Make HotWire importable when running the script directly.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from hotwire.core.config import load as load_config  # noqa: E402
+from hotwire.core.config import load as load_config, setConfigValue  # noqa: E402
 from hotwire.core.modes import C_EVSE_MODE  # noqa: E402
 from hotwire.core.worker import HotWireWorker  # noqa: E402
 
@@ -36,6 +36,12 @@ def main() -> int:
         "--config",
         help="path to hotwire.ini (overrides HOTWIRE_CONFIG env var)",
     )
+    parser.add_argument(
+        "--evccid-only",
+        action="store_true",
+        help="read the EVCCID, refuse the session and wait for the next one. "
+             "The vehicle never reaches PreCharge.",
+    )
     args = parser.parse_args()
 
     if args.config:
@@ -46,6 +52,8 @@ def main() -> int:
         )
 
     load_config()
+    if args.evccid_only:
+        setConfigValue("evse_stop_after_evccid", True)
 
     is_sim = 0 if args.hw else 1
 

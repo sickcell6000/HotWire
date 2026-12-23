@@ -30,6 +30,7 @@ from ..exi.connector import (
     exiEncode,
     removeV2GTPHeader,
 )
+from ..core.config import getOptionalBool
 from ..helpers import prettyHexMessage
 from ..plc.tcp_socket import (
     STATE_CONNECTED,
@@ -39,7 +40,7 @@ from ..plc.tcp_socket import (
 )
 import json as _json
 
-from .constants import DEFAULT_EVSE_ID_HEX
+from .constants import DEFAULT_EVSE_ID_HEX, DIN_RC_FAILED
 from .message_observer import MessageObserver
 from .pause_controller import PauseController
 
@@ -427,6 +428,19 @@ class fsmEvse:
                 f"E{self.schemaSelection}a_"
                 f"{params['ResponseCode']}_{params['EVSEID']}"
             )
+
+        if getOptionalBool("evse_stop_after_evccid", False):
+            # Read the ID and nothing more: refuse the session, so the vehicle
+            # never gets to PreCharge and keeps its contactors open.
+            self.addToTrace("evse_stop_after_evccid: refusing the session")
+            self._intercept_and_send(
+                "SessionSetupRes",
+                {"ResponseCode": DIN_RC_FAILED, "EVSEID": DEFAULT_EVSE_ID_HEX},
+                build,
+            )
+            self.publishStatus("EVCCID read, session refused")
+            self.enterState(STATE_STOPPED)
+            return
 
         self._intercept_and_send(
             "SessionSetupRes",
@@ -891,6 +905,10 @@ class fsmEvse:
         # session terminus and waits for the next vehicle.
         if self.cyclesInState >= 166:                  # ~5 s @ 30 ms TICK
             self.addToTrace("Stopped state settled — auto-reinitializing for next session")
+            self.reInit()
+        elif (getOptionalBool("evse_stop_after_evccid", False)
+                and not self.Tcp.client_sockets):
+            # The refused vehicle has hung up: be ready for its next try.
             self.reInit()
 
     # ---- dispatch table --------------------------------------------

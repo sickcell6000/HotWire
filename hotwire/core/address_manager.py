@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import socket
 import subprocess
 import sys
 from typing import Optional
@@ -145,7 +146,9 @@ class addressManager:
                                 x = sIp.find("/")
                                 if x > 0:
                                     sIp = sIp[0:x]
-                                foundAddresses.append(sIp)
+                                foundAddresses.append(
+                                    sIp + self._linux_scope_suffix()
+                                )
                         if (
                             blInTheEthernetChapter == 1
                             and line.find(" link/ether") > 0
@@ -184,6 +187,16 @@ class addressManager:
                     + foundAddresses[0]
                 )
         print(f"[addressManager] Local IPv6 = {self.localIpv6Address}")
+
+    @staticmethod
+    def _linux_scope_suffix() -> str:
+        """``%<index>`` of ``eth_interface``. ``ip addr`` leaves it out, but
+        the TCP server cannot bind a link-local address without it."""
+        try:
+            return f"%{socket.if_nametoindex(getConfigValue('eth_interface'))}"
+        except OSError as e:
+            print(f"[addressManager] ERROR: no interface index: {e}")
+            return ""
 
     def findLocalMacAddress(self) -> None:
         """On Windows, look up the MAC of ``eth_windows_interface_name``

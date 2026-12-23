@@ -83,6 +83,16 @@ def getConfigValueBool(key: str) -> bool:
         sys.exit(1)
 
 
+def getOptionalBool(key: str, default: bool) -> bool:
+    """Like :func:`getConfigValueBool`, but a missing key gives ``default``
+    so that older ini files keep working. A malformed value still exits."""
+    try:
+        return load().getboolean("general", key, fallback=default)
+    except ValueError:
+        print(f"ERROR: boolean config key '{key}' invalid in {_config_path}")
+        sys.exit(1)
+
+
 def setConfigValue(key: str, value: str | bool | int) -> None:
     """Mutate the in-memory ConfigParser.
 
